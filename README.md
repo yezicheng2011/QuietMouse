@@ -25,11 +25,13 @@ Website: https://quietmouse.org · Personal home: https://danielye2011.uk
 | **Hold** a finger still for about 0.4 s, then move the mouse | Press-and-drag (select text, move files, resize windows) |
 | Lift the finger | Releases the drag |
 | Press the mouse down as usual | Works exactly as before |
+| Hold left (or right) click and touch the opposite half | Simultaneous left + right click (like a traditional two-button mouse) |
 
 - The left/right split follows **System Settings → Mouse → Secondary click**. With a single-button setup, every tap is a left click.
 - Quiet Mouse ignores touches that aren't taps: two fingers, a swiping finger, a moving pointer, or a finger left down too long.
 - A tap that coincides with a physical press is dropped, so you never get a double click.
 - The drag only begins once you move after holding. Resting a finger on the mouse without moving it never clicks anything.
+- With **Disable Gestures (Scroll Only)** enabled, all Magic Mouse gestures (Mission Control, Space swipes, Smart Zoom, page swipes, and horizontal scrolling) are blocked, leaving only a vertical scroll wheel. MacBook trackpads are not affected.
 
 ## The menu-bar icon
 
@@ -37,6 +39,8 @@ A mouse glyph in the menu bar means the app is running. Its menu offers:
 
 - **Tap to Click** — switch tapping on or off without quitting.
 - **Hold to Drag** — switch press-and-hold on or off.
+- **Disable Gestures (Scroll Only)** — block all Magic Mouse gestures and horizontal scrolling, keeping only vertical scrolling like a traditional scroll wheel.
+- **Simultaneous Left + Right Click** — hold one mouse button and touch the opposite half of the surface to press both buttons at once.
 - **Grant Permissions…** — shown only while a permission is missing; opens the right settings page.
 - **Open at Login** — start automatically (put the app in Applications first).
 

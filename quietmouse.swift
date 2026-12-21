@@ -29,6 +29,8 @@ let debug = args.contains("--debug")
 let flip = args.contains("--flip")
 var tapEnabled = true
 var holdEnabled = true
+var disableGestures = false
+var simultaneousClickEnabled = true
 
 func log(_ s: @autoclosure () -> String) {
     if debug { print(s()); fflush(stdout) }
@@ -95,7 +97,7 @@ func rightZoneStart() -> Float {
     return 0.5
 }
 
-// MARK: - Physical click tracking
+// MARK: - Physical click, gesture & chord tracking
 
 let stateLock = NSLock()
 var lastPhysicalDown = -1000.0
@@ -103,6 +105,36 @@ var lastSynthClick = -1000.0
 var lastClickTime = -1000.0
 var lastClickPoint = CGPoint.zero
 var clickCount: Int64 = 0
+
+// Magic Mouse contact & scroll tracking (so we only filter Magic Mouse, never Trackpads).
+var mouseTouchCount = 0
+var lastMouseTouchTime = -1000.0
+var mouseScrollActive = false
+var blockingMouseGestureUntil = -1000.0
+var currentLeftFingerIDs = Set<Int32>()
+var currentRightFingerIDs = Set<Int32>()
+
+// Simultaneous left + right click state. While one button is physically held down,
+// touching the opposite half of the Magic Mouse holds the other button until lifted.
+var physicalLeftDown = false
+var physicalRightDown = false
+var synthChordDown = false
+var synthChordRight = false
+var chordFingerID: Int32? = nil
+var preExistingOppositeIDs = Set<Int32>()
+
+// Gesture CGEventType raw values (matching NSEvent.EventType).
+let gestureEventTypes: Set<UInt32> = [
+    18, // rotate
+    19, // beginGesture
+    20, // endGesture
+    29, // gesture (Mission Control, Space swipe, fluid swipe, DockControl)
+    30, // magnify
+    31, // swipe
+    32, // smartMagnify (1-finger double-tap Smart Zoom)
+    33, // quickLook
+    34, // pressure
+]
 
 func now() -> Double { ProcessInfo.processInfo.systemUptime }
 
@@ -133,12 +165,86 @@ func endDrag() {
     postButton(down: false, right: right, at: CGEvent(source: nil)?.location ?? .zero)
 }
 
+func releaseChordButton() {
+    stateLock.lock()
+    guard synthChordDown else { stateLock.unlock(); return }
+    synthChordDown = false
+    let right = synthChordRight
+    chordFingerID = nil
+    stateLock.unlock()
+    log("chord \(right ? "right" : "left") up")
+    postButton(down: false, right: right, at: CGEvent(source: nil)?.location ?? .zero)
+}
+
 let tapCallback: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let t = eventTap { CGEvent.tapEnable(tap: t, enable: true) }
         return Unmanaged.passUnretained(event)
     }
     if event.getIntegerValueField(.eventSourceUserData) == selfMarker { return Unmanaged.passUnretained(event) }
+
+    // Block all Magic Mouse gestures when "Disable Gestures" is enabled, leaving Trackpad gestures intact.
+    if gestureEventTypes.contains(type.rawValue) {
+        guard disableGestures else { return Unmanaged.passUnretained(event) }
+        let t = now()
+        stateLock.lock()
+        let fromMouse = mouseTouchCount > 0 || (t - lastMouseTouchTime) < 0.35 || t < blockingMouseGestureUntil
+        if fromMouse { blockingMouseGestureUntil = t + 0.5 }
+        stateLock.unlock()
+        if fromMouse {
+            log("blocked gesture type=\(type.rawValue)")
+            return nil
+        }
+        return Unmanaged.passUnretained(event)
+    }
+
+    // Filter Magic Mouse scroll events: keep only vertical scroll wheel when "Disable Gestures" is enabled,
+    // and suppress accidental scroll during simultaneous left+right clicks or button holds.
+    if type == .scrollWheel {
+        let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+        guard isContinuous else { return Unmanaged.passUnretained(event) }
+        let phase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+        let momentum = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+        let t = now()
+        stateLock.lock()
+        let recentMouseTouch = mouseTouchCount > 0 || (t - lastMouseTouchTime) < 0.25
+        if phase == 1 || (phase == 0 && momentum == 0) {
+            mouseScrollActive = recentMouseTouch
+        } else if phase == 2 && recentMouseTouch {
+            mouseScrollActive = true
+        }
+        let isMouseScroll = mouseScrollActive
+        let buttonActive = physicalLeftDown || physicalRightDown || synthChordDown || holdDragging
+        let chordActive = synthChordDown
+        if momentum == 8 || momentum == 16 || (momentum == 0 && (phase == 4 || phase == 8)) {
+            mouseScrollActive = false
+        }
+        stateLock.unlock()
+
+        guard isMouseScroll else { return Unmanaged.passUnretained(event) }
+        if chordActive || (disableGestures && buttonActive) {
+            return nil
+        }
+        guard disableGestures else { return Unmanaged.passUnretained(event) }
+
+        let dy = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        let dx = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+        let lineY = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let fixedY = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+
+        // Strip horizontal scroll so the surface behaves strictly like a vertical scroll wheel.
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
+
+        let isEndPhase = (phase == 4 || phase == 8 || momentum == 8 || momentum == 16)
+        if !isEndPhase {
+            if (dy == 0 && lineY == 0 && fixedY == 0) || (abs(dx) > abs(dy) * 2 && abs(dx) >= 4) {
+                return nil
+            }
+        }
+        return Unmanaged.passUnretained(event)
+    }
 
     if type == .mouseMoved {
         stateLock.lock()
@@ -157,9 +263,44 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
         return Unmanaged.passUnretained(event)
     }
 
-    stateLock.lock(); lastPhysicalDown = now(); stateLock.unlock()
-    endDrag() // a real press takes over from any synthetic hold
-    log("physical press")
+    switch type {
+    case .leftMouseDown:
+        stateLock.lock()
+        lastPhysicalDown = now()
+        physicalLeftDown = true
+        preExistingOppositeIDs = currentRightFingerIDs
+        stateLock.unlock()
+        endDrag() // a real press takes over from any synthetic hold
+        log("physical left down")
+    case .leftMouseUp:
+        stateLock.lock()
+        physicalLeftDown = false
+        preExistingOppositeIDs.removeAll()
+        stateLock.unlock()
+        releaseChordButton()
+        log("physical left up")
+    case .rightMouseDown:
+        stateLock.lock()
+        lastPhysicalDown = now()
+        physicalRightDown = true
+        preExistingOppositeIDs = currentLeftFingerIDs
+        stateLock.unlock()
+        endDrag()
+        log("physical right down")
+    case .rightMouseUp:
+        stateLock.lock()
+        physicalRightDown = false
+        preExistingOppositeIDs.removeAll()
+        stateLock.unlock()
+        releaseChordButton()
+        log("physical right up")
+    case .otherMouseDown:
+        stateLock.lock(); lastPhysicalDown = now(); stateLock.unlock()
+        endDrag()
+        log("physical other down")
+    default:
+        break
+    }
     return Unmanaged.passUnretained(event)
 }
 var eventTap: CFMachPort?
@@ -269,6 +410,78 @@ let contactCallback: MTContactCallback = { device, fingers, count, _, _ in
         }
     }
     let n = touching.count
+    let split = rightZoneStart()
+    var leftIDs = Set<Int32>()
+    var rightIDs = Set<Int32>()
+    for f in touching {
+        let x = flip ? (1 - f.normalized.pos.x) : f.normalized.pos.x
+        if x >= split { rightIDs.insert(f.identifier) } else { leftIDs.insert(f.identifier) }
+    }
+    let touchingIDs = leftIDs.union(rightIDs)
+    let t = now()
+
+    var chordEvent: (down: Bool, right: Bool)? = nil
+    stateLock.lock()
+    mouseTouchCount = n
+    if n > 0 { lastMouseTouchTime = t }
+    currentLeftFingerIDs = leftIDs
+    currentRightFingerIDs = rightIDs
+    preExistingOppositeIDs.formIntersection(touchingIDs)
+
+    let physDown = physicalLeftDown || physicalRightDown
+    if simultaneousClickEnabled {
+        if physicalLeftDown {
+            if synthChordDown && synthChordRight {
+                if let cid = chordFingerID, !touchingIDs.contains(cid) {
+                    synthChordDown = false
+                    chordFingerID = nil
+                    chordEvent = (false, true)
+                }
+            } else if !synthChordDown && split <= 1 {
+                if let newID = rightIDs.first(where: { !preExistingOppositeIDs.contains($0) }) {
+                    synthChordDown = true
+                    synthChordRight = true
+                    chordFingerID = newID
+                    chordEvent = (true, true)
+                }
+            }
+        } else if physicalRightDown {
+            if synthChordDown && !synthChordRight {
+                if let cid = chordFingerID, !touchingIDs.contains(cid) {
+                    synthChordDown = false
+                    chordFingerID = nil
+                    chordEvent = (false, false)
+                }
+            } else if !synthChordDown {
+                if let newID = leftIDs.first(where: { !preExistingOppositeIDs.contains($0) }) {
+                    synthChordDown = true
+                    synthChordRight = false
+                    chordFingerID = newID
+                    chordEvent = (true, false)
+                }
+            }
+        } else if synthChordDown {
+            let right = synthChordRight
+            synthChordDown = false
+            chordFingerID = nil
+            chordEvent = (false, right)
+        }
+    }
+    stateLock.unlock()
+
+    if let ev = chordEvent {
+        log("chord \(ev.right ? "right" : "left") \(ev.down ? "down" : "up")")
+        postButton(down: ev.down, right: ev.right, at: CGEvent(source: nil)?.location ?? .zero)
+    }
+
+    if physDown {
+        st.active = false
+        st.cancelled = false
+        st.holdHandled = false
+        st.prevCount = n
+        return 0
+    }
+
     if debug && n > 0 && !st.active {
         log("frame: \(n) finger(s), states \(touching.map { $0.state }), x=\(touching.map { String(format: "%.2f", $0.normalized.pos.x) })")
     }
@@ -281,7 +494,7 @@ let contactCallback: MTContactCallback = { device, fingers, count, _, _ in
         let f = touching[0]
         st.active = true
         st.cancelled = false
-        st.startTime = now()
+        st.startTime = t
         st.startX = f.normalized.pos.x
         st.startY = f.normalized.pos.y
         st.travel = 0
@@ -329,16 +542,31 @@ func scanDevices() {
         log("listening on Magic Mouse \(String(id, radix: 16))")
     }
     registeredIDs.formIntersection(present)
+    if registeredIDs.isEmpty { releaseChordButton() }
 }
 
-// MARK: - Event tap for physical presses
+// MARK: - Event tap for physical presses, scroll & gestures
 
 func installEventTap() {
     guard eventTap == nil else { return }
-    let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.rightMouseDown.rawValue)
-        | (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.mouseMoved.rawValue)
-    guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                      eventsOfInterest: mask, callback: tapCallback, userInfo: nil) else { return }
+    var mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue)
+        | (1 << CGEventType.leftMouseUp.rawValue)
+        | (1 << CGEventType.rightMouseDown.rawValue)
+        | (1 << CGEventType.rightMouseUp.rawValue)
+        | (1 << CGEventType.otherMouseDown.rawValue)
+        | (1 << CGEventType.otherMouseUp.rawValue)
+        | (1 << CGEventType.mouseMoved.rawValue)
+        | (1 << CGEventType.leftMouseDragged.rawValue)
+        | (1 << CGEventType.rightMouseDragged.rawValue)
+        | (1 << CGEventType.scrollWheel.rawValue)
+    for raw in gestureEventTypes {
+        mask |= (UInt64(1) << UInt64(raw))
+    }
+    // Prefer HID-level tap so system gestures (Mission Control, Space swipes) can be blocked before Dock sees them.
+    guard let tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                      eventsOfInterest: mask, callback: tapCallback, userInfo: nil)
+        ?? CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                             eventsOfInterest: mask, callback: tapCallback, userInfo: nil) else { return }
     eventTap = tap
     CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
     CGEvent.tapEnable(tap: tap, enable: true)
@@ -350,12 +578,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let toggleItem = NSMenuItem(title: "Tap to Click", action: #selector(toggleTap), keyEquivalent: "")
     let holdItem = NSMenuItem(title: "Hold to Drag", action: #selector(toggleHold), keyEquivalent: "")
+    let gesturesItem = NSMenuItem(title: "Disable Gestures (Scroll Only)", action: #selector(toggleGestures), keyEquivalent: "")
+    let chordItem = NSMenuItem(title: "Simultaneous Left + Right Click", action: #selector(toggleSimultaneousClick), keyEquivalent: "")
     let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
     let permItem = NSMenuItem(title: "Grant Permissions…", action: #selector(openPermissions), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ note: Notification) {
         tapEnabled = UserDefaults.standard.object(forKey: "tapEnabled") as? Bool ?? true
         holdEnabled = UserDefaults.standard.object(forKey: "holdEnabled") as? Bool ?? true
+        disableGestures = UserDefaults.standard.object(forKey: "disableGestures") as? Bool ?? false
+        simultaneousClickEnabled = UserDefaults.standard.object(forKey: "simultaneousClickEnabled") as? Bool ?? true
 
         statusItem.button?.image = menuBarGlyph()
         applyAppIcon()
@@ -366,6 +598,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.addItem(toggleItem)
         menu.addItem(holdItem)
+        menu.addItem(gesturesItem)
+        menu.addItem(chordItem)
         menu.addItem(permItem)
         menu.addItem(.separator())
         menu.addItem(loginItem)
@@ -393,6 +627,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         toggleItem.state = tapEnabled ? .on : .off
         holdItem.state = holdEnabled ? .on : .off
+        gesturesItem.state = disableGestures ? .on : .off
+        chordItem.state = simultaneousClickEnabled ? .on : .off
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         permItem.isHidden = permissionsOK
     }
@@ -426,7 +662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func updateIcon() {
-        statusItem.button?.appearsDisabled = !tapEnabled
+        statusItem.button?.appearsDisabled = !(tapEnabled || disableGestures || simultaneousClickEnabled)
     }
 
     @objc func toggleTap() {
@@ -442,7 +678,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !holdEnabled { endDrag() }
     }
 
-    func applicationWillTerminate(_ note: Notification) { endDrag() }
+    @objc func toggleGestures() {
+        disableGestures.toggle()
+        UserDefaults.standard.set(disableGestures, forKey: "disableGestures")
+        updateIcon()
+    }
+
+    @objc func toggleSimultaneousClick() {
+        simultaneousClickEnabled.toggle()
+        UserDefaults.standard.set(simultaneousClickEnabled, forKey: "simultaneousClickEnabled")
+        if !simultaneousClickEnabled { releaseChordButton() }
+        updateIcon()
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        endDrag()
+        releaseChordButton()
+    }
 
     @objc func toggleLogin() {
         do {
